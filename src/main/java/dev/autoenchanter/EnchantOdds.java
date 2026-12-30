@@ -13,13 +13,14 @@ import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.tags.EnchantmentTags;
 import net.minecraft.util.Util;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.enchantment.Enchantable;
 import net.minecraft.world.item.enchantment.Enchantment;
 
 /**
- * Odds of getting each enchantment on a book, following EnchantmentMenu and EnchantmentHelper.
+ * Odds of getting each enchantment on a book, tool or armor piece, following EnchantmentMenu and EnchantmentHelper.
  *
  * <p>The menu cost of each button follows from the bookshelf count and is enumerated exactly. A cost then becomes a "power"
  * (cost plus a random bonus, +-15%), also exact. Which enchantments a power gives is sampled once per power. All inputs come
@@ -69,6 +70,11 @@ public final class EnchantOdds {
 			return 0;
 		}
 
+		/** Whether two books from a table combine into this level. */
+		public boolean fromTwoBooks(int level) {
+			return this.bestTableLevel > 0 && level == this.bestTableLevel + 1 && level <= this.maxLevel;
+		}
+
 		/** Whether enchanting a book with 30 levels, as some loot does, can give exactly this level. */
 		public boolean fromLevel30(int level) {
 			for (int power = (int) Math.floor(31 * (1 - SPREAD)); power <= 31 * (1 + SPREAD); power++) {
@@ -91,18 +97,44 @@ public final class EnchantOdds {
 		static final Outlook NONE = new Outlook(0, 0, 0);
 	}
 
-	/** Chance per menu cost that a book is wanted: by its preview, and hidden behind a different preview. */
+	/** What gets enchanted to change the offers when none is wanted. */
+	public enum Reroll {
+		/** The item itself, with the button that wastes the fewest levels. */
+		CHEAP,
+		/** The item itself, with the button likeliest to give something wanted anyway. */
+		BEST,
+		/** A plain book with the cheapest button, leaving the item alone. */
+		SPARE_BOOK
+	}
+
+	/** Chances per menu cost of getting what is wanted. */
 	public static final class GoalOdds {
+		/** The preview shows something wanted, so this offer gets taken. */
 		private final double[] shown;
+		/** As above, and the result then has everything it must have. */
+		private final double[] won;
+		/** The preview shows something else, but the result has everything it must have. */
 		private final double[] hidden;
 
 		private GoalOdds(int size) {
 			this.shown = new double[size];
+			this.won = new double[size];
 			this.hidden = new double[size];
 		}
 
-		public Outlook outlook(int shelves, int playerLevel, boolean cheapRerolls) {
+		/** Whether any table could ever do it. */
+		public boolean possible() {
+			for (int shelves = 0; shelves <= MAX_SHELVES; shelves++) {
+				if (this.outlook(shelves, Integer.MAX_VALUE, Reroll.BEST).score > 0) {
+					return true;
+				}
+			}
+			return false;
+		}
+
+		public Outlook outlook(int shelves, int playerLevel, Reroll reroll) {
 			double[] shownBy = new double[BUTTONS];
+			double[] wonBy = new double[BUTTONS];
 			double[] hiddenBy = new double[BUTTONS];
 			double[] usable = new double[BUTTONS];
 			double chance = 1.0 / (8 * (shelves + 1));
@@ -113,6 +145,7 @@ public final class EnchantOdds {
 						if (cost > button && cost <= playerLevel) {
 							usable[button] += chance;
 							shownBy[button] += chance * this.shown[cost];
+							wonBy[button] += chance * this.won[cost];
 							hiddenBy[button] += chance * this.hidden[cost];
 						}
 					}
@@ -120,20 +153,22 @@ public final class EnchantOdds {
 			}
 
 			double noneShown = 1;
+			double wonByPreview = 0;
 			double levelsOnHit = 0;
 			for (int button = 0; button < BUTTONS; button++) {
 				levelsOnHit += noneShown * shownBy[button] * (button + 1);
+				wonByPreview += noneShown * wonBy[button];
 				noneShown *= 1 - shownBy[button];
 			}
 
 			Outlook best = Outlook.NONE;
-			for (int button = 0; button < BUTTONS; button++) {
+			for (int button = 0; button < (reroll == Reroll.SPARE_BOOK ? 1 : BUTTONS); button++) {
 				if (usable[button] <= 0) {
 					continue;
 				}
-				double success = 1 - noneShown + noneShown * hiddenBy[button];
+				double success = wonByPreview + (reroll == Reroll.SPARE_BOOK ? 0 : noneShown * hiddenBy[button]);
 				// Each roll also costs lapis, a book and time, hence the extra 1.
-				double effort = cheapRerolls ? 1 + levelsOnHit + noneShown * (button + 1) : 1;
+				double effort = reroll == Reroll.BEST ? 1 : 1 + levelsOnHit + noneShown * (button + 1);
 				double score = success * usable[button] / effort;
 				if (score > best.score) {
 					best = new Outlook(score, success, button);
@@ -142,6 +177,16 @@ public final class EnchantOdds {
 			return best;
 		}
 	}
+
+	/** Odds for enchanting one tool or armor piece itself. Its entries hold the best level a table can give that item. */
+	public record Gear(EnchantOdds table, GoalOdds goals) {
+	}
+
+	private record GearKey(RegistryAccess registries, Item item, int enchantability, Map<String, Integer> goals) {
+	}
+
+	private static GearKey gearKey;
+	private static CompletableFuture<Gear> gear;
 
 	/** The enchantments a table can give. */
 	private final List<Entry> entries = new ArrayList<>();
@@ -154,36 +199,54 @@ public final class EnchantOdds {
 	/** [menu cost][power] */
 	private double[][] powerOdds;
 
-	private EnchantOdds() {
+	private boolean[][] compatible;
+	private int bonusRange;
+
+	private EnchantOdds(RegistryAccess registries, ItemStack stack) {
+		boolean isBook = stack.is(Items.BOOK);
+		registries.lookupOrThrow(Registries.ENCHANTMENT).listElements().filter(holder -> !holder.is(EnchantmentTags.CURSE))
+			.forEach(holder -> this.allEntries.add(new Entry(holder.key().identifier().toString(), holder)));
+		this.allEntries.sort(Comparator.comparing(entry -> entry.holder.value().description().getString()));
+		for (Entry entry : this.allEntries) {
+			this.byId.put(entry.id, entry);
+			if (entry.holder.is(EnchantmentTags.IN_ENCHANTING_TABLE) && (isBook || entry.holder.value().isPrimaryItem(stack))) {
+				this.entries.add(entry);
+			}
+		}
+		int count = this.entries.size();
+		this.compatible = new boolean[count][count];
+		for (int i = 0; i < count; i++) {
+			for (int j = 0; j < count; j++) {
+				this.compatible[i][j] = Enchantment.areCompatible(this.entries.get(i).holder, this.entries.get(j).holder);
+			}
+		}
+		this.bonusRange = enchantability(stack) / 4 + 1;
 	}
 
-	/** Odds for this world; computed once on a background thread. */
+	private static int enchantability(ItemStack stack) {
+		Enchantable enchantable = stack.get(DataComponents.ENCHANTABLE);
+		return enchantable == null ? 0 : enchantable.value();
+	}
+
+	/** Odds for books in this world; computed once on a background thread. */
 	public static synchronized CompletableFuture<EnchantOdds> forWorld(RegistryAccess registries) {
 		if (cached == null || cachedFor != registries) {
-			EnchantOdds odds = new EnchantOdds();
-			registries.lookupOrThrow(Registries.ENCHANTMENT).listElements().filter(holder -> !holder.is(EnchantmentTags.CURSE))
-				.forEach(holder -> odds.allEntries.add(new Entry(holder.key().identifier().toString(), holder)));
-			odds.allEntries.sort(Comparator.comparing(entry -> entry.holder.value().description().getString()));
-			odds.allEntries.forEach(entry -> {
-				odds.byId.put(entry.id, entry);
-				if (entry.holder.is(EnchantmentTags.IN_ENCHANTING_TABLE)) {
-					odds.entries.add(entry);
-				}
-			});
-
-			int count = odds.entries.size();
-			boolean[][] compatible = new boolean[count][count];
-			for (int i = 0; i < count; i++) {
-				for (int j = 0; j < count; j++) {
-					compatible[i][j] = Enchantment.areCompatible(odds.entries.get(i).holder, odds.entries.get(j).holder);
-				}
-			}
-			Enchantable enchantable = new ItemStack(Items.BOOK).get(DataComponents.ENCHANTABLE);
-			int bonusRange = enchantable == null ? 1 : enchantable.value() / 4 + 1;
+			EnchantOdds odds = new EnchantOdds(registries, new ItemStack(Items.BOOK));
 			cachedFor = registries;
-			cached = CompletableFuture.supplyAsync(() -> odds.compute(compatible, bonusRange), Util.backgroundExecutor());
+			cached = CompletableFuture.supplyAsync(odds::computeBooks, Util.backgroundExecutor());
 		}
 		return cached;
+	}
+
+	/** Odds of one enchantment giving this item every goal at once. Keeps the last answer, as the panel asks again and again. */
+	public static synchronized CompletableFuture<Gear> forGear(RegistryAccess registries, ItemStack stack, Map<String, Integer> goals) {
+		GearKey key = new GearKey(registries, stack.getItem(), enchantability(stack), Map.copyOf(goals));
+		if (gear == null || !key.equals(gearKey)) {
+			EnchantOdds odds = new EnchantOdds(registries, stack);
+			gearKey = key;
+			gear = CompletableFuture.supplyAsync(() -> new Gear(odds, odds.computeGear(key.goals)), Util.backgroundExecutor());
+		}
+		return gear;
 	}
 
 	public List<Entry> entries() {
@@ -213,15 +276,21 @@ public final class EnchantOdds {
 					}
 				}
 			}
+			result.won[cost] = result.shown[cost];
 			result.hidden[cost] = Math.max(0, Math.min(1, contains) - result.shown[cost]);
 		}
 		return result;
 	}
 
+	/** Chance that enchanting at this menu cost gives everything wanted. */
+	public static double chanceAtCost(GoalOdds odds, int cost) {
+		return odds.won[cost] + odds.hidden[cost];
+	}
+
 	/** Chance that a book enchanted at this menu cost has the enchantment at this level or better. */
 	public double chanceAtCost(String id, int level, int cost) {
 		GoalOdds odds = this.forGoals(Map.of(id, level));
-		return odds.shown[cost] + odds.hidden[cost];
+		return chanceAtCost(odds, cost);
 	}
 
 	private static int cost(int selected, int button, int shelves) {
@@ -232,46 +301,92 @@ public final class EnchantOdds {
 		};
 	}
 
-	private EnchantOdds compute(boolean[][] compatible, int bonusRange) {
+	private interface Sink {
+		void accept(int power, int[] picked, int size);
+	}
+
+	private EnchantOdds computeBooks() {
+		this.computePowers();
+		this.shown = new double[this.powerOdds[0].length][this.entries.size()];
+		this.contained = new double[this.powerOdds[0].length][this.entries.size()];
+		this.sample(true, (power, picked, size) -> {
+			for (int i = 0; i < size; i++) {
+				this.contained[power][picked[i]] += 1.0 / SAMPLES;
+				this.shown[power][picked[i]] += 1.0 / SAMPLES / size;
+			}
+		});
+		return this;
+	}
+
+	private GoalOdds computeGear(Map<String, Integer> goals) {
+		this.computePowers();
+		int powers = this.powerOdds[0].length;
+		double[] shownAt = new double[powers];
+		double[] wonAt = new double[powers];
+		double[] hiddenAt = new double[powers];
+		this.sample(false, (power, picked, size) -> {
+			int matches = 0;
+			for (int i = 0; i < size; i++) {
+				Entry entry = this.entries.get(picked[i]);
+				Integer wanted = goals.get(entry.id);
+				if (wanted != null && entry.levelAt(power) >= wanted) {
+					matches++;
+				}
+			}
+			double previewed = (double) matches / size / SAMPLES;
+			shownAt[power] += previewed;
+			if (matches == goals.size()) {
+				wonAt[power] += previewed;
+				hiddenAt[power] += 1.0 / SAMPLES - previewed;
+			}
+		});
+
+		GoalOdds result = new GoalOdds(this.powerOdds.length);
+		for (int cost = 1; cost < this.powerOdds.length; cost++) {
+			for (int power = 1; power < powers; power++) {
+				double chance = this.powerOdds[cost][power];
+				result.shown[cost] += chance * shownAt[power];
+				result.won[cost] += chance * wonAt[power];
+				result.hidden[cost] += chance * hiddenAt[power];
+			}
+		}
+		return result;
+	}
+
+	private void computePowers() {
 		int maxCost = Math.max(8 + (MAX_SHELVES >> 1) + MAX_SHELVES, MAX_SHELVES * 2);
-		int maxBase = maxCost + 1 + 2 * (bonusRange - 1);
+		int maxBase = maxCost + 1 + 2 * (this.bonusRange - 1);
 		int maxPower = (int) Math.ceil(maxBase * (1 + SPREAD)) + 1;
 
 		this.powerOdds = new double[maxCost + 1][maxPower + 1];
 		for (int cost = 1; cost <= maxCost; cost++) {
-			for (int a = 0; a < bonusRange; a++) {
-				for (int b = 0; b < bonusRange; b++) {
+			for (int a = 0; a < this.bonusRange; a++) {
+				for (int b = 0; b < this.bonusRange; b++) {
 					int base = cost + 1 + a + b;
 					for (int power = 1; power <= maxPower; power++) {
 						double from = power == 1 ? 0 : triangularCdf(((power - 0.5) / base - 1) / SPREAD);
 						double to = triangularCdf(((power + 0.5) / base - 1) / SPREAD);
-						this.powerOdds[cost][power] += (to - from) / (bonusRange * bonusRange);
+						this.powerOdds[cost][power] += (to - from) / (this.bonusRange * this.bonusRange);
 					}
 				}
 			}
 		}
+		for (int power = 1; power <= maxPower; power++) {
+			if (this.powerOdds[maxCost][power] > 0 || power < maxCost) {
+				for (Entry entry : this.entries) {
+					entry.bestTableLevel = Math.max(entry.bestTableLevel, entry.levelAt(power));
+				}
+			}
+		}
+	}
 
+	/** Plays EnchantmentHelper.selectEnchantment many times for every power. */
+	private void sample(boolean isBook, Sink sink) {
 		int count = this.entries.size();
-		this.shown = new double[maxPower + 1][count];
-		this.contained = new double[maxPower + 1][count];
 		SplittableRandom random = new SplittableRandom(26_1_2);
 		boolean[] available = new boolean[count];
 		int[] picked = new int[count];
-		for (int power = 1; power <= maxPower; power++) {
-			boolean reachable = this.powerOdds[maxCost][power] > 0;
-			boolean any = false;
-			for (int i = 0; i < count; i++) {
-				Entry entry = this.entries.get(i);
-				int level = entry.levelAt(power);
-				any |= level > 0;
-				if (reachable || power < maxCost) {
-					entry.bestTableLevel = Math.max(entry.bestTableLevel, level);
-				}
-			}
-			if (!any) {
-				continue;
-			}
-
+		for (int power = 1; power < this.powerOdds[0].length; power++) {
 			for (int sample = 0; sample < SAMPLES; sample++) {
 				for (int i = 0; i < count; i++) {
 					available[i] = this.entries.get(i).levelAt(power) > 0;
@@ -279,10 +394,13 @@ public final class EnchantOdds {
 				int size = 0;
 				int remaining = power;
 				int pick = this.pick(available, random);
+				if (pick < 0) {
+					break; // Nothing exists at this power.
+				}
 				picked[size++] = pick;
 				while (random.nextInt(50) <= remaining) {
 					for (int i = 0; i < count; i++) {
-						available[i] &= compatible[pick][i];
+						available[i] &= this.compatible[pick][i];
 					}
 					pick = this.pick(available, random);
 					if (pick < 0) {
@@ -292,18 +410,14 @@ public final class EnchantOdds {
 					remaining /= 2;
 				}
 
-				if (size > 1) {
+				if (isBook && size > 1) {
 					// Books lose one enchantment at random.
 					int dropped = random.nextInt(size);
 					picked[dropped] = picked[--size];
 				}
-				for (int i = 0; i < size; i++) {
-					this.contained[power][picked[i]] += 1.0 / SAMPLES;
-					this.shown[power][picked[i]] += 1.0 / SAMPLES / size;
-				}
+				sink.accept(power, picked, size);
 			}
 		}
-		return this;
 	}
 
 	private int pick(boolean[] available, SplittableRandom random) {

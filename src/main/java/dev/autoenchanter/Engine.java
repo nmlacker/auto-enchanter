@@ -9,8 +9,11 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.screens.inventory.AnvilScreen;
 import net.minecraft.client.gui.screens.inventory.EnchantmentScreen;
 import net.minecraft.client.gui.screens.inventory.GrindstoneScreen;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -23,16 +26,20 @@ import net.minecraft.core.IdMap;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.CommonComponents;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.ComponentUtils;
 import net.minecraft.network.chat.MutableComponent;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.AnvilMenu;
 import net.minecraft.world.inventory.EnchantmentMenu;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.enchantment.Enchantment;
 import net.minecraft.world.item.enchantment.EnchantmentHelper;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
 import org.jspecify.annotations.Nullable;
 
@@ -49,10 +56,22 @@ public final class Engine {
 	/** Below this share of the odds a high-level player would have, stop instead of wasting levels. */
 	private static final double POOR_ODDS = 0.05;
 
-	private enum Phase { IDLE, OPEN_TABLE, LOAD, DECIDE, RESULT, TORCHES, OPEN_GRINDSTONE, GRIND, COLLECT_XP }
+	private enum Phase { IDLE, OPEN_TABLE, LOAD, DECIDE, RESULT, TORCHES, OPEN_GRINDSTONE, GRIND, COLLECT_XP, OPEN_ANVIL, COMBINE }
 
 	/** How a run is going to end, once the leftovers are cleaned up. */
 	private record Ending(Component message, boolean success) {
+	}
+
+	/** Two books of the table's best level that make the wanted one. */
+	private static final class Combo {
+		private final EnchantOdds.Entry entry;
+		private final int level;
+		private final List<ItemStack> parts = new ArrayList<>();
+
+		private Combo(EnchantOdds.Entry entry, int level) {
+			this.entry = entry;
+			this.level = level;
+		}
 	}
 
 	private Phase phase = Phase.IDLE;
@@ -62,15 +81,31 @@ public final class Engine {
 	private ClientLevel level;
 	private BlockPos table;
 	private BlockPos grindstone;
+	private BlockPos anvil;
 	private EnchantOdds odds;
 	private final Map<String, Integer> remaining = new HashMap<>();
+	/** Goals a table cannot make, to remind the player of at the end. */
+	private final List<Component> elsewhere = new ArrayList<>();
 	private EnchantOdds.GoalOdds goalOdds;
+	private final List<Combo> combos = new ArrayList<>();
+	private boolean combineFailed;
+
+	/** The tool or armor piece being rolled, exactly as it is now, or null when rolling books. */
+	private @Nullable ItemStack gear;
+	/** The gear got enchantments that do not match the goals, so it has to go through the grindstone. */
+	private boolean gearNeedsReset;
+	private boolean resettingGear;
+	/** The next roll enchants a plain book, only to change the offers for the gear. */
+	private boolean rerollWithBook;
+
 	private final List<ItemStack> misses = new ArrayList<>();
 	private int rolled;
 	private int kept;
 	private int recycled;
 	private boolean torchHintShown;
 	private @Nullable Ending ending;
+	/** Why the last run stopped, for the table screen, which hides the chat. */
+	private @Nullable Component lastMessage;
 
 	private final Set<BlockPos> ownTorches = new HashSet<>();
 	private final Deque<TorchPlanner.Edit> edits = new ArrayDeque<>();
@@ -96,6 +131,10 @@ public final class Engine {
 		return this.rolled;
 	}
 
+	public @Nullable Component lastMessage() {
+		return this.lastMessage;
+	}
+
 	public Set<BlockPos> ownTorches() {
 		return this.ownTorches;
 	}
@@ -104,6 +143,7 @@ public final class Engine {
 	public void tableUsed(BlockPos pos) {
 		if (!this.isRunning()) {
 			this.table = pos.immutable();
+			this.lastMessage = null;
 		}
 	}
 
@@ -111,7 +151,14 @@ public final class Engine {
 		return this.table;
 	}
 
-	public void start(Minecraft mc, EnchantOdds odds) {
+	/** The unenchanted tool or armor piece lying in the table, or null. */
+	public static @Nullable ItemStack gearIn(EnchantmentMenu menu) {
+		ItemStack input = menu.getSlot(0).getItem();
+		return input.isEmpty() || input.is(Items.BOOK) || !input.isEnchantable() ? null : input;
+	}
+
+	/** @param gearOdds odds for the gear lying in the table, or null to roll books */
+	public void start(Minecraft mc, EnchantOdds odds, EnchantOdds.@Nullable Gear gearOdds) {
 		LocalPlayer player = mc.player;
 		if (this.isRunning() || player == null || mc.level == null) {
 			return;
@@ -120,39 +167,22 @@ public final class Engine {
 			say(player, Component.translatable("autoenchanter.stop.no_table"), ChatFormatting.RED);
 			return;
 		}
+		this.level = this.level == mc.level ? this.level : this.changeLevel(mc.level);
+		this.grindstone = this.findBlock(player, state -> state.is(Blocks.GRINDSTONE));
 		this.remaining.clear();
-		boolean tableCannotMakeSome = false;
-		for (Map.Entry<String, Integer> goal : Config.get().goals.entrySet()) {
-			EnchantOdds.Entry entry = odds.entry(goal.getKey());
-			if (entry == null) {
-				continue;
+		this.elsewhere.clear();
+		this.combos.clear();
+		this.gear = null;
+		if (gearOdds != null) {
+			if (!this.prepareGear(player, gearOdds)) {
+				return;
 			}
-			int wanted = Math.min(goal.getValue(), entry.maxLevel);
-			if (entry.bestTableLevel >= wanted) {
-				this.remaining.put(entry.id, wanted);
-			} else {
-				tableCannotMakeSome = true;
-				say(player, BookSources.title(entry, wanted), ChatFormatting.GOLD);
-				BookSources.of(entry, wanted).forEach(source -> Compat.say(player, source));
-			}
-		}
-		if (this.remaining.isEmpty() && tableCannotMakeSome) {
-			// Nothing to roll: close the table so the chat can be read.
-			player.closeContainer();
-			return;
-		}
-		if (this.remaining.isEmpty()) {
-			say(player, Component.translatable("autoenchanter.stop.no_goal"), ChatFormatting.RED);
+		} else if (!this.prepareBooks(player, odds)) {
 			return;
 		}
 
-		if (this.level != mc.level) {
-			this.ownTorches.clear();
-		}
-		this.level = mc.level;
 		this.odds = odds;
-		this.goalOdds = odds.forGoals(this.remaining);
-		this.grindstone = this.findGrindstone(player);
+		this.goalOdds = gearOdds != null ? gearOdds.goals() : odds.forGoals(this.remaining);
 		this.misses.clear();
 		this.rolled = 0;
 		this.kept = 0;
@@ -162,15 +192,86 @@ public final class Engine {
 		this.edits.clear();
 		this.editAttempts = 0;
 		this.swappedSlot = -1;
+		this.gearNeedsReset = false;
+		this.resettingGear = false;
+		this.rerollWithBook = false;
+		this.combineFailed = false;
+		this.lastMessage = null;
 		this.selectedBefore = player.getInventory().getSelectedSlot();
 		this.yawBefore = player.getYRot();
 		this.pitchBefore = player.getXRot();
 		this.enter(Phase.LOAD);
 	}
 
+	private ClientLevel changeLevel(ClientLevel next) {
+		this.ownTorches.clear();
+		return next;
+	}
+
+	private boolean prepareBooks(LocalPlayer player, EnchantOdds odds) {
+		boolean tableCannotMakeSome = false;
+		for (Map.Entry<String, Integer> goal : Config.get().goals.entrySet()) {
+			EnchantOdds.Entry entry = odds.entry(goal.getKey());
+			if (entry == null) {
+				continue;
+			}
+			int wanted = Math.min(goal.getValue(), entry.maxLevel);
+			if (entry.bestTableLevel >= wanted) {
+				this.remaining.put(entry.id, wanted);
+			} else if (entry.fromTwoBooks(wanted)) {
+				this.remaining.put(entry.id, wanted - 1);
+				this.combos.add(new Combo(entry, wanted));
+			} else {
+				tableCannotMakeSome = true;
+				this.elsewhere.add(name(entry, wanted));
+				say(player, BookSources.title(entry, wanted), ChatFormatting.GOLD);
+				BookSources.of(entry, wanted).forEach(source -> Compat.say(player, source));
+			}
+		}
+		if (this.remaining.isEmpty() && tableCannotMakeSome) {
+			// Nothing to roll: close the table so the chat can be read.
+			player.closeContainer();
+			return false;
+		}
+		if (this.remaining.isEmpty()) {
+			say(player, Component.translatable("autoenchanter.stop.no_goal"), ChatFormatting.RED);
+			return false;
+		}
+		return true;
+	}
+
+	private boolean prepareGear(LocalPlayer player, EnchantOdds.Gear gearOdds) {
+		ItemStack item = gearIn((EnchantmentMenu) player.containerMenu).copy();
+		for (Map.Entry<String, Integer> goal : Config.get().goals.entrySet()) {
+			EnchantOdds.Entry entry = gearOdds.table().entry(goal.getKey());
+			if (entry == null) {
+				continue;
+			}
+			if (entry.bestTableLevel < goal.getValue()) {
+				Component name = name(entry, Math.min(goal.getValue(), entry.maxLevel));
+				say(player, entry.bestTableLevel > 0
+					? Component.translatable("autoenchanter.stop.gear_level", name, item.getHoverName(), name(entry, entry.bestTableLevel))
+					: Component.translatable("autoenchanter.stop.gear_never", name, item.getHoverName()), ChatFormatting.RED);
+				player.closeContainer();
+				return false;
+			}
+			this.remaining.put(entry.id, goal.getValue());
+		}
+		String problem = this.remaining.isEmpty() ? "no_goal" : !gearOdds.goals().possible() ? "gear_conflict"
+			: this.grindstone == null ? "gear_grindstone" : null;
+		if (problem != null) {
+			say(player, Component.translatable("autoenchanter.stop." + problem, item.getHoverName()), ChatFormatting.RED);
+			player.closeContainer();
+			return false;
+		}
+		this.gear = item;
+		return true;
+	}
+
 	/** Stop button: tidy up the torches, then stop. */
 	public void requestStop(Minecraft mc) {
 		if (this.isRunning() && this.ending == null) {
+			this.combos.clear(); // Combining costs levels, so leave that to the player.
 			this.finish(mc, new Ending(Component.translatable("autoenchanter.stop.user"), false));
 		}
 	}
@@ -212,7 +313,18 @@ public final class Engine {
 					this.abort(mc, Component.translatable("autoenchanter.stop.closed"));
 				}
 			}
-			case OPEN_TABLE, OPEN_GRINDSTONE -> this.open(mc, player);
+			case COMBINE -> {
+				if (mc.screen instanceof AnvilScreen screen) {
+					this.combine(mc, player, screen.getMenu());
+				} else if (mc.screen == null && ++this.waited > 5) {
+					if (this.level.getBlockState(this.anvil).is(BlockTags.ANVIL)) {
+						this.abort(mc, Component.translatable("autoenchanter.stop.closed"));
+					} else {
+						this.cleanUp(mc, player); // The anvil broke: use another one, if there is any.
+					}
+				}
+			}
+			case OPEN_TABLE, OPEN_GRINDSTONE, OPEN_ANVIL -> this.open(mc, player);
 			case TORCHES, COLLECT_XP -> {
 				if (mc.screen != null) {
 					return; // Paused until the player closes their screen.
@@ -250,8 +362,13 @@ public final class Engine {
 	// ---- At the table ----
 
 	private void load(Minecraft mc, LocalPlayer player, EnchantmentMenu menu) {
+		if (this.timedOut()) {
+			this.finish(mc, new Ending(Component.translatable("autoenchanter.stop.timeout"), false));
+			return;
+		}
 		ItemStack input = menu.getSlot(0).getItem();
-		if (!input.isEmpty() && !isPlainBook(input)) {
+		boolean loadGear = this.gear != null && !this.rerollWithBook;
+		if (!input.isEmpty() && !(loadGear ? ItemStack.isSameItemSameComponents(input, this.gear) : isPlainBook(input))) {
 			this.shiftClick(mc, player, menu, 0);
 			if (menu.getSlot(0).hasItem()) {
 				this.finishOrGrind(mc, player, Component.translatable("autoenchanter.stop.full"));
@@ -260,9 +377,7 @@ public final class Engine {
 		}
 
 		if (!player.hasInfiniteMaterials() && menu.getGoldCount() < EnchantOdds.BUTTONS) {
-			int lapis = findSlot(menu, 2, stack -> stack.is(Items.LAPIS_LAZULI));
-			if (lapis >= 0) {
-				this.shiftClick(mc, player, menu, lapis);
+			if (this.topUpLapis(mc, player, menu)) {
 				return;
 			}
 			if (menu.getGoldCount() == 0) {
@@ -271,20 +386,81 @@ public final class Engine {
 			}
 		}
 
-		if (input.isEmpty()) {
+		if (input.isEmpty() && loadGear) {
+			int slot = findSlot(menu, 2, stack -> ItemStack.isSameItemSameComponents(stack, this.gear));
+			if (slot < 0) {
+				this.finish(mc, new Ending(Component.translatable("autoenchanter.stop.gear_missing"), false));
+				return;
+			}
+			if (!hasRoom(player, menu, 0)) {
+				this.finishOrGrind(mc, player, Component.translatable("autoenchanter.stop.full"));
+				return;
+			}
+			this.shiftClick(mc, player, menu, slot);
+		} else if (!input.isEmpty()) {
+			if (!hasRoom(player, menu, 0)) {
+				this.finishOrGrind(mc, player, Component.translatable("autoenchanter.stop.full"));
+				return;
+			}
+		} else {
 			int book = findSlot(menu, 2, Engine::isPlainBook);
 			if (book < 0) {
 				this.finishOrGrind(mc, player, Component.translatable("autoenchanter.stop.books"));
 				return;
 			}
 			// The finished book needs a slot of its own.
-			if (player.getInventory().getFreeSlot() < 0 && menu.getSlot(book).getItem().getCount() > 1) {
+			if (!hasRoom(player, menu, menu.getSlot(book).getItem().getCount() > 1 ? 1 : 0)) {
 				this.finishOrGrind(mc, player, Component.translatable("autoenchanter.stop.full"));
 				return;
 			}
 			this.shiftClick(mc, player, menu, book);
 		}
 		this.enter(Phase.DECIDE);
+	}
+
+	/**
+	 * Whether everything in the table still fits in the inventory with some slots to spare. Leaving the table hands its contents
+	 * back, and the game drops on the ground what does not fit.
+	 */
+	private static boolean hasRoom(LocalPlayer player, EnchantmentMenu menu, int spare) {
+		long free = player.getInventory().getNonEquipmentItems().stream().filter(ItemStack::isEmpty).count();
+		if (menu.getSlot(0).hasItem()) {
+			free--; // Once enchanted it stacks with nothing.
+		}
+		ItemStack lapis = menu.getSlot(1).getItem();
+		int merges = player.getInventory().getNonEquipmentItems().stream().filter(other -> ItemStack.isSameItemSameComponents(lapis, other))
+			.mapToInt(other -> other.getMaxStackSize() - other.getCount()).sum();
+		if (!lapis.isEmpty() && merges < lapis.getCount()) {
+			free--;
+		}
+		return free >= spare;
+	}
+
+	/** Moves more lapis into the table. Returns false when that is not possible, so that the run never waits for it. */
+	private boolean topUpLapis(Minecraft mc, LocalPlayer player, EnchantmentMenu menu) {
+		ItemStack inTable = menu.getSlot(1).getItem().copy();
+		int best = -1;
+		boolean bestMerges = false;
+		for (int slot = 2; slot < menu.slots.size(); slot++) {
+			ItemStack stack = menu.getSlot(slot).getItem();
+			if (!stack.is(Items.LAPIS_LAZULI)) {
+				continue;
+			}
+			// Renamed lapis, for example, does not stack with ordinary lapis. It can still replace a smaller stack.
+			boolean merges = inTable.isEmpty() || ItemStack.isSameItemSameComponents(stack, inTable);
+			if (!merges && stack.getCount() <= inTable.getCount()) {
+				continue;
+			}
+			if (best < 0 || merges && !bestMerges || merges == bestMerges && stack.getCount() > menu.getSlot(best).getItem().getCount()) {
+				best = slot;
+				bestMerges = merges;
+			}
+		}
+		if (best < 0) {
+			return false;
+		}
+		this.shiftClick(mc, player, menu, bestMerges ? best : 1);
+		return !ItemStack.matches(inTable, menu.getSlot(1).getItem());
 	}
 
 	private void decide(Minecraft mc, LocalPlayer player, EnchantmentMenu menu) {
@@ -298,6 +474,15 @@ public final class Engine {
 		boolean free = player.hasInfiniteMaterials();
 		int xpLevel = free ? Integer.MAX_VALUE : player.experienceLevel;
 		int lapis = free ? Integer.MAX_VALUE : menu.getGoldCount();
+
+		if (this.rerollWithBook) {
+			if (affordable(menu, 0, xpLevel)) {
+				this.press(mc, menu, 0);
+			} else {
+				this.finishOrGrind(mc, player, Component.translatable("autoenchanter.stop.levels", menu.costs[0], xpLevel));
+			}
+			return;
+		}
 
 		boolean shownButNoLapis = false;
 		for (int button = 0; button < EnchantOdds.BUTTONS; button++) {
@@ -316,9 +501,12 @@ public final class Engine {
 		}
 
 		Config config = Config.get();
+		boolean spareBook = this.gear != null && findSlot(menu, 2, Engine::isPlainBook) >= 0;
+		EnchantOdds.Reroll reroll = !config.cheapRerolls ? EnchantOdds.Reroll.BEST
+			: spareBook || this.gear != null && this.canGrind(player) ? EnchantOdds.Reroll.SPARE_BOOK : EnchantOdds.Reroll.CHEAP;
 		int torches = countTorches(player);
 		TorchPlanner planner = new TorchPlanner(player, this.level, this.table, this.ownTorches, torches, config);
-		EnchantOdds.Outlook here = this.goalOdds.outlook(planner.currentShelves, xpLevel, config.cheapRerolls);
+		EnchantOdds.Outlook here = this.goalOdds.outlook(planner.currentShelves, xpLevel, reroll);
 		EnchantOdds.Outlook best = here;
 		EnchantOdds.Outlook ideal = EnchantOdds.Outlook.NONE;
 		int bestShelves = planner.currentShelves;
@@ -326,12 +514,12 @@ public final class Engine {
 			if (!planner.canReach(shelves)) {
 				continue;
 			}
-			EnchantOdds.Outlook outlook = this.goalOdds.outlook(shelves, xpLevel, config.cheapRerolls);
+			EnchantOdds.Outlook outlook = this.goalOdds.outlook(shelves, xpLevel, reroll);
 			if (outlook.score() > best.score()) {
 				best = outlook;
 				bestShelves = shelves;
 			}
-			EnchantOdds.Outlook unlimited = this.goalOdds.outlook(shelves, Integer.MAX_VALUE, config.cheapRerolls);
+			EnchantOdds.Outlook unlimited = this.goalOdds.outlook(shelves, Integer.MAX_VALUE, reroll);
 			if (unlimited.score() > ideal.score()) {
 				ideal = unlimited;
 			}
@@ -342,18 +530,18 @@ public final class Engine {
 			return;
 		}
 		if (best.score() < ideal.score() * POOR_ODDS) {
-			this.finishOrGrind(mc, player, Component.translatable("autoenchanter.stop.levels", this.levelNeeded(planner, ideal.score()), xpLevel));
+			this.finishOrGrind(mc, player, Component.translatable("autoenchanter.stop.levels", this.levelNeeded(planner, ideal.score(), reroll), xpLevel));
 			return;
 		}
 
 		if (config.useTorches && !this.torchHintShown) {
-			this.hintMissingTorches(player, xpLevel, torches, best.score());
+			this.hintMissingTorches(player, xpLevel, torches, best.score(), reroll);
 		}
 		if (bestShelves != planner.currentShelves && best.score() > here.score() * WORTH_MOVING) {
 			int target = bestShelves;
 			for (int shelves = 0; shelves <= EnchantOdds.MAX_SHELVES; shelves++) {
 				if (planner.canReach(shelves) && planner.changesFor(shelves) < planner.changesFor(target)
-					&& this.goalOdds.outlook(shelves, xpLevel, config.cheapRerolls).score() >= best.score() * NEARLY_BEST) {
+					&& this.goalOdds.outlook(shelves, xpLevel, reroll).score() >= best.score() * NEARLY_BEST) {
 					target = shelves;
 				}
 			}
@@ -361,6 +549,15 @@ public final class Engine {
 			return;
 		}
 
+		if (reroll == EnchantOdds.Reroll.SPARE_BOOK) {
+			if (spareBook) {
+				this.rerollWithBook = true;
+				this.enter(Phase.LOAD);
+			} else {
+				this.finishOrGrind(mc, player, Component.translatable("autoenchanter.stop.books")); // Turns misses back into books.
+			}
+			return;
+		}
 		for (int button = here.rerollButton(); button >= 0; button--) {
 			if (affordable(menu, button, xpLevel) && lapis > button) {
 				this.press(mc, menu, button);
@@ -370,13 +567,13 @@ public final class Engine {
 		this.finishOrGrind(mc, player, Component.translatable("autoenchanter.stop.levels", menu.costs[0], xpLevel));
 	}
 
-	private void hintMissingTorches(LocalPlayer player, int xpLevel, int torches, double score) {
+	private void hintMissingTorches(LocalPlayer player, int xpLevel, int torches, double score, EnchantOdds.Reroll reroll) {
 		Config config = Config.get();
 		TorchPlanner unlimited = new TorchPlanner(player, this.level, this.table, this.ownTorches, Integer.MAX_VALUE, config);
 		int wanted = -1;
 		double wantedScore = score * WORTH_MOVING;
 		for (int shelves = 0; shelves <= EnchantOdds.MAX_SHELVES; shelves++) {
-			double candidate = unlimited.canReach(shelves) ? this.goalOdds.outlook(shelves, xpLevel, config.cheapRerolls).score() : 0;
+			double candidate = unlimited.canReach(shelves) ? this.goalOdds.outlook(shelves, xpLevel, reroll).score() : 0;
 			if (candidate > wantedScore) {
 				wantedScore = candidate;
 				wanted = shelves;
@@ -391,18 +588,18 @@ public final class Engine {
 
 	private int shelvesNeeded() {
 		for (int shelves = 0; shelves < EnchantOdds.MAX_SHELVES; shelves++) {
-			if (this.goalOdds.outlook(shelves, Integer.MAX_VALUE, true).score() > 0) {
+			if (this.goalOdds.outlook(shelves, Integer.MAX_VALUE, EnchantOdds.Reroll.CHEAP).score() > 0) {
 				return shelves;
 			}
 		}
 		return EnchantOdds.MAX_SHELVES;
 	}
 
-	private int levelNeeded(TorchPlanner planner, double idealScore) {
+	private int levelNeeded(TorchPlanner planner, double idealScore, EnchantOdds.Reroll reroll) {
 		for (int xpLevel = 1; xpLevel < 100; xpLevel++) {
 			for (int shelves = 0; shelves <= EnchantOdds.MAX_SHELVES; shelves++) {
 				if (planner.canReach(shelves)
-					&& this.goalOdds.outlook(shelves, xpLevel, Config.get().cheapRerolls).score() >= idealScore * POOR_ODDS) {
+					&& this.goalOdds.outlook(shelves, xpLevel, reroll).score() >= idealScore * POOR_ODDS) {
 					return xpLevel;
 				}
 			}
@@ -427,7 +624,8 @@ public final class Engine {
 
 	private void takeResult(Minecraft mc, LocalPlayer player, EnchantmentMenu menu) {
 		ItemStack result = menu.getSlot(0).getItem().copy();
-		if (!result.is(Items.ENCHANTED_BOOK)) {
+		boolean isGear = this.gear != null && !this.rerollWithBook;
+		if (isGear ? !EnchantmentHelper.hasAnyEnchantments(result) : !result.is(Items.ENCHANTED_BOOK)) {
 			if (this.timedOut()) {
 				this.finish(mc, new Ending(Component.translatable("autoenchanter.stop.timeout"), false));
 			}
@@ -436,13 +634,17 @@ public final class Engine {
 
 		this.shiftClick(mc, player, menu, 0);
 		this.rolled++;
+		if (isGear) {
+			this.takeGear(mc, player, result);
+			return;
+		}
 
 		boolean foundGoal = false;
 		boolean worthKeeping = false;
 		for (Object2IntMap.Entry<Holder<Enchantment>> entry : EnchantmentHelper.getEnchantmentsForCrafting(result).entrySet()) {
-			if (atLeast(this.remaining, entry.getKey(), entry.getIntValue())) {
+			if (this.gear == null && atLeast(this.remaining, entry.getKey(), entry.getIntValue())) {
 				foundGoal = true;
-				this.remaining.remove(id(entry.getKey()));
+				this.countGoal(id(entry.getKey()), result);
 			}
 			worthKeeping |= this.isWorthKeeping(entry.getKey(), entry.getIntValue());
 		}
@@ -451,7 +653,8 @@ public final class Engine {
 			this.kept++;
 			say(player, Component.translatable("autoenchanter.found", describe(result)), ChatFormatting.GREEN);
 			if (this.remaining.isEmpty()) {
-				this.finish(mc, new Ending(Component.translatable("autoenchanter.stop.done"), true));
+				this.finish(mc, new Ending(this.elsewhere.isEmpty() ? Component.translatable("autoenchanter.stop.done")
+					: Component.translatable("autoenchanter.stop.done_table", ComponentUtils.formatList(this.elsewhere, Component.literal(", "))), true));
 				return;
 			}
 			this.goalOdds = this.odds.forGoals(this.remaining);
@@ -461,7 +664,40 @@ public final class Engine {
 		} else {
 			this.misses.add(result);
 		}
+		this.rerollWithBook = false;
 		this.enter(Phase.LOAD);
+	}
+
+	private void countGoal(String id, ItemStack book) {
+		for (Combo combo : this.combos) {
+			if (combo.entry.id.equals(id)) {
+				combo.parts.add(book);
+				if (combo.parts.size() < 2) {
+					return; // One more of the same.
+				}
+			}
+		}
+		this.remaining.remove(id);
+	}
+
+	private void takeGear(Minecraft mc, LocalPlayer player, ItemStack result) {
+		this.gear = result;
+		int matches = 0;
+		for (Object2IntMap.Entry<Holder<Enchantment>> entry : EnchantmentHelper.getEnchantmentsForCrafting(result).entrySet()) {
+			if (atLeast(this.remaining, entry.getKey(), entry.getIntValue())) {
+				matches++;
+			}
+		}
+		if (matches == this.remaining.size()) {
+			this.kept++;
+			this.remaining.clear();
+			say(player, Component.translatable("autoenchanter.found", describe(result)), ChatFormatting.GREEN);
+			this.finish(mc, new Ending(Component.translatable("autoenchanter.stop.gear_done", result.getHoverName()), true));
+			return;
+		}
+		this.gearNeedsReset = true;
+		player.closeContainer();
+		this.enter(Phase.OPEN_GRINDSTONE);
 	}
 
 	private boolean isWorthKeeping(Holder<Enchantment> enchantment, int level) {
@@ -600,14 +836,14 @@ public final class Engine {
 
 	// ---- Grindstone ----
 
-	private @Nullable BlockPos findGrindstone(LocalPlayer player) {
+	private @Nullable BlockPos findBlock(LocalPlayer player, Predicate<BlockState> filter) {
 		BlockPos nearest = null;
 		double nearestDistance = Double.MAX_VALUE;
 		int range = (int) Math.ceil(player.blockInteractionRange()) + 1;
 		BlockPos eyes = BlockPos.containing(player.getEyePosition());
 		for (BlockPos pos : BlockPos.betweenClosed(eyes.offset(-range, -range, -range), eyes.offset(range, range, range))) {
 			double distance = pos.distToCenterSqr(player.getEyePosition());
-			if (distance < nearestDistance && inReach(player, pos) && this.level.getBlockState(pos).is(Blocks.GRINDSTONE)) {
+			if (distance < nearestDistance && inReach(player, pos) && filter.test(this.level.getBlockState(pos))) {
 				nearest = pos.immutable();
 				nearestDistance = distance;
 			}
@@ -616,7 +852,7 @@ public final class Engine {
 	}
 
 	private boolean canGrind(LocalPlayer player) {
-		return Config.get().autoDisenchant && !this.misses.isEmpty() && this.grindstone != null && inReach(player, this.grindstone)
+		return (this.gearNeedsReset || Config.get().autoDisenchant && !this.misses.isEmpty()) && this.grindstone != null && inReach(player, this.grindstone)
 			&& this.level.getBlockState(this.grindstone).is(Blocks.GRINDSTONE);
 	}
 
@@ -632,10 +868,16 @@ public final class Engine {
 
 	private void grind(Minecraft mc, LocalPlayer player, AbstractContainerMenu menu) {
 		if (menu.getSlot(2).hasItem()) {
+			ItemStack result = menu.getSlot(2).getItem().copy();
 			this.shiftClick(mc, player, menu, 2);
 			if (menu.getSlot(2).hasItem()) {
 				this.misses.clear();
+				this.gearNeedsReset = false;
 				this.finish(mc, new Ending(Component.translatable("autoenchanter.stop.full"), false));
+			} else if (this.resettingGear) {
+				this.gear = result;
+				this.resettingGear = false;
+				this.gearNeedsReset = false;
 			} else {
 				this.recycled++;
 			}
@@ -644,13 +886,26 @@ public final class Engine {
 		if (menu.getSlot(0).hasItem() || menu.getSlot(1).hasItem()) {
 			if (this.timedOut()) {
 				this.misses.clear();
+				this.gearNeedsReset = false;
 				this.finish(mc, new Ending(Component.translatable("autoenchanter.stop.timeout"), false));
 			}
 			return;
 		}
 
+		if (this.gearNeedsReset) {
+			int slot = findSlot(menu, 3, stack -> ItemStack.isSameItemSameComponents(stack, this.gear));
+			if (slot < 0) {
+				this.gearNeedsReset = false;
+				this.finish(mc, new Ending(Component.translatable("autoenchanter.stop.gear_missing"), false));
+				return;
+			}
+			this.waited = 0;
+			this.resettingGear = true;
+			this.shiftClick(mc, player, menu, slot);
+			return;
+		}
 		// Only touch books this run made: match each one exactly.
-		while (!this.misses.isEmpty()) {
+		while (Config.get().autoDisenchant && !this.misses.isEmpty()) {
 			ItemStack miss = this.misses.removeLast();
 			int slot = findSlot(menu, 3, stack -> ItemStack.isSameItemSameComponents(stack, miss));
 			if (slot >= 0) {
@@ -680,18 +935,107 @@ public final class Engine {
 		}
 	}
 
+	// ---- Anvil ----
+
+	private @Nullable Combo readyCombo() {
+		return this.combos.stream().filter(combo -> combo.parts.size() == 2).findFirst().orElse(null);
+	}
+
+	private void combine(Minecraft mc, LocalPlayer player, AnvilMenu menu) {
+		Combo combo = this.readyCombo();
+		if (combo == null) {
+			player.closeContainer();
+			this.cleanUp(mc, player);
+			return;
+		}
+
+		if (menu.getSlot(2).hasItem()) {
+			ItemStack result = menu.getSlot(2).getItem().copy();
+			int cost = menu.getCost();
+			if (!player.hasInfiniteMaterials() && player.experienceLevel < cost) {
+				this.giveUpCombining(mc, player, combo, Component.translatable("autoenchanter.combine.levels", cost, player.experienceLevel));
+				return;
+			}
+			this.shiftClick(mc, player, menu, 2);
+			if (menu.getSlot(2).hasItem()) {
+				this.giveUpCombining(mc, player, combo, Component.translatable("autoenchanter.stop.full"));
+				return;
+			}
+			say(player, Component.translatable("autoenchanter.combined", describe(result)), ChatFormatting.GREEN);
+			this.waited = 0;
+			// Another pair may have shared one of these two books, or both.
+			List<ItemStack> used = List.copyOf(combo.parts);
+			this.combos.remove(combo);
+			for (Combo other : this.combos) {
+				other.parts.replaceAll(part -> used.stream().anyMatch(book -> book == part) ? result : part);
+			}
+			this.combos.removeIf(other -> other.parts.contains(result)
+				&& EnchantmentHelper.getEnchantmentsForCrafting(result).getLevel(other.entry.holder) >= other.level);
+			return;
+		}
+
+		for (int slot = 0; slot < 2; slot++) {
+			if (!menu.getSlot(slot).hasItem()) {
+				ItemStack part = combo.parts.get(slot);
+				int from = findSlot(menu, 3, stack -> ItemStack.isSameItemSameComponents(stack, part));
+				if (from < 0) {
+					this.giveUpCombining(mc, player, combo, Component.translatable("autoenchanter.combine.missing"));
+				} else {
+					this.shiftClick(mc, player, menu, from);
+				}
+				return;
+			}
+		}
+		if (this.timedOut()) {
+			this.giveUpCombining(mc, player, combo, Component.translatable("autoenchanter.combine.refused"));
+		}
+	}
+
+	/** Leaves the two books in the inventory and carries on with the rest. */
+	private void giveUpCombining(Minecraft mc, LocalPlayer player, Combo combo, Component reason) {
+		this.skipCombo(player, combo, reason);
+		player.closeContainer();
+		this.cleanUp(mc, player);
+	}
+
+	private void skipCombo(LocalPlayer player, Combo combo, Component reason) {
+		this.combos.remove(combo);
+		this.combineFailed = true;
+		say(player, reason, ChatFormatting.YELLOW);
+		say(player, Component.translatable("autoenchanter.combine.yourself", name(combo.entry, combo.level - 1), name(combo.entry, combo.level)),
+			ChatFormatting.YELLOW);
+	}
+
 	// ---- Shared ----
 
 	private void open(Minecraft mc, LocalPlayer player) {
-		boolean isTable = this.phase == Phase.OPEN_TABLE;
-		if (isTable ? mc.screen instanceof EnchantmentScreen : mc.screen instanceof GrindstoneScreen) {
-			this.enter(isTable ? Phase.LOAD : Phase.GRIND);
+		BlockPos pos;
+		Class<? extends Screen> screen;
+		Phase next;
+		switch (this.phase) {
+			case OPEN_TABLE -> {
+				pos = this.table;
+				screen = EnchantmentScreen.class;
+				next = Phase.LOAD;
+			}
+			case OPEN_GRINDSTONE -> {
+				pos = this.grindstone;
+				screen = GrindstoneScreen.class;
+				next = Phase.GRIND;
+			}
+			default -> {
+				pos = this.anvil;
+				screen = AnvilScreen.class;
+				next = Phase.COMBINE;
+			}
+		}
+		if (screen.isInstance(mc.screen)) {
+			this.enter(next);
 			return;
 		}
 		if (mc.screen != null || this.walkedAway(mc, player)) {
 			return;
 		}
-		BlockPos pos = isTable ? this.table : this.grindstone;
 		if (!this.aimed) {
 			player.lookAt(EntityAnchorArgument.Anchor.EYES, pos.getCenter());
 			this.aimed = true;
@@ -715,7 +1059,7 @@ public final class Engine {
 		return true;
 	}
 
-	/** Ends the run in order: recycle what is left, take down torches, report. */
+	/** Ends the run in order: recycle what is left, combine books, take down torches, report. */
 	private void finish(Minecraft mc, Ending ending) {
 		this.ending = ending;
 		this.editAttempts = 0;
@@ -727,6 +1071,18 @@ public final class Engine {
 			player.closeContainer();
 			this.enter(Phase.OPEN_GRINDSTONE);
 			return;
+		}
+		while (this.readyCombo() != null) {
+			this.anvil = this.findBlock(player, state -> state.is(BlockTags.ANVIL));
+			if (this.anvil != null) {
+				player.closeContainer();
+				this.enter(Phase.OPEN_ANVIL);
+				return;
+			}
+			this.skipCombo(player, this.readyCombo(), Component.translatable("autoenchanter.combine.no_anvil"));
+		}
+		if (this.combineFailed && this.ending.success) {
+			this.ending = new Ending(Component.translatable("autoenchanter.stop.uncombined"), false);
 		}
 		if (Config.get().removeTorchesWhenDone && this.editAttempts == 0) {
 			List<TorchPlanner.Edit> removals = this.ownTorches.stream()
@@ -752,7 +1108,8 @@ public final class Engine {
 		this.restoreHand(mc, player);
 		player.setYRot(this.yawBefore);
 		player.setXRot(this.pitchBefore);
-		say(player, ending.message, ending.success ? ChatFormatting.GREEN : ChatFormatting.RED);
+		this.lastMessage = ending.message.copy().withStyle(ending.success ? ChatFormatting.GREEN : ChatFormatting.RED);
+		say(player, this.lastMessage, ending.success ? ChatFormatting.GREEN : ChatFormatting.RED);
 		if (!ending.success && !this.remaining.isEmpty()) {
 			MutableComponent missing = Component.empty();
 			this.remaining.forEach((id, wanted) -> {
@@ -771,7 +1128,7 @@ public final class Engine {
 		this.pause();
 	}
 
-	private static int findSlot(AbstractContainerMenu menu, int from, java.util.function.Predicate<ItemStack> filter) {
+	private static int findSlot(AbstractContainerMenu menu, int from, Predicate<ItemStack> filter) {
 		for (int slot = from; slot < menu.slots.size(); slot++) {
 			ItemStack stack = menu.getSlot(slot).getItem();
 			if (!stack.isEmpty() && filter.test(stack)) {

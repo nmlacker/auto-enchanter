@@ -13,6 +13,14 @@ fabricApi {
 	}
 }
 
+// -Pshard=1 or -Pshard=2 runs half of the in-game test.
+loom.runs.named('clientGameTest') {
+	vmArg "-Xmx1536m"
+	if (project.hasProperty('shard')) {
+		vmArg "-Dautoenchanter.shard=${shard}"
+	}
+}
+
 sourceSets {
 	main {
 		java.srcDir rootProject.file('src/main/java')

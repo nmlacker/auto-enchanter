@@ -39,10 +39,8 @@ final class SettingsScreen extends Screen {
 		this.toggle("remove_torches", this.config.removeTorchesWhenDone, value -> this.config.removeTorchesWhenDone = value);
 		this.addRenderableWidget(new DelaySlider(this.columnLeft(), this.nextY, this.columnWidth()));
 
-		EnchantListWidget keep = new EnchantListWidget(this.width / 2 + 4, 24, this.columnWidth(), this.height - 56,
-			Component.translatable("autoenchanter.settings.always_keep"), this.config.alwaysKeep, true, () -> { });
-		keep.setOdds(this.odds);
-		this.addRenderableWidget(keep);
+		this.addRenderableWidget(new EnchantListWidget(this.width / 2 + 4, 24, this.columnWidth(), this.height - 56,
+			Component.translatable("autoenchanter.settings.always_keep"), this.odds, this.config.alwaysKeep, true, () -> { }));
 		this.addRenderableWidget(Button.builder(CommonComponents.GUI_DONE, button -> this.onClose())
 			.bounds(this.width / 2 - 75, this.height - 26, 150, 20).build());
 	}

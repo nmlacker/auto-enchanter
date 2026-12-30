@@ -6,6 +6,7 @@ import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.AbstractWidget;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.FormattedCharSequence;
+import net.minecraft.world.item.ItemStack;
 
 /** A widget that draws itself with calls that work in every supported game version. */
 abstract class DrawnWidget extends AbstractWidget {
@@ -33,6 +34,10 @@ abstract class DrawnWidget extends AbstractWidget {
 
 	protected final void text(Font font, FormattedCharSequence text, int x, int y, int color) {
 		this.graphics.drawString(font, text, x, y, color);
+	}
+
+	protected final void item(ItemStack stack, int x, int y) {
+		this.graphics.renderItem(stack, x, y);
 	}
 
 	protected final void clip(int left, int top, int right, int bottom) {
