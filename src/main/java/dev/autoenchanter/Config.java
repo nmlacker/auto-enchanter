@@ -26,6 +26,8 @@ public final class Config {
 	public boolean keepMaxBooks = true;
 	/** Tables cannot put e.g. Efficiency V on a book; when set, the best level they can give counts as maximum. */
 	public boolean bestTableLevelCountsAsMax = true;
+	/** Do not roll for books the player carries already. */
+	public boolean countOwnedBooks = true;
 	public boolean autoDisenchant = true;
 	public boolean useTorches = true;
 	/** Also remove torches that this mod did not place. */

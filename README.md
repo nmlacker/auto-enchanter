@@ -8,8 +8,8 @@ Needs [Fabric Loader](https://fabricmc.net/use/) 0.20.1 or newer. Put the jar fo
 
 | Minecraft | Java | Jar |
 | --- | --- | --- |
-| 26.1.2 | 25 | `versions/26.1.2/build/libs/auto-enchanter-mc26.1.2-1.2.0.jar` |
-| 1.21.11 | 21 | `versions/1.21.11/build/libs/auto-enchanter-mc1.21.11-1.2.0.jar` |
+| 26.1.2 | 25 | `versions/26.1.2/build/libs/auto-enchanter-mc26.1.2-1.3.0.jar` |
+| 1.21.11 | 21 | `versions/1.21.11/build/libs/auto-enchanter-mc1.21.11-1.3.0.jar` |
 
 Servers do not need the mod, but many forbid automation, so check the rules first.
 
@@ -39,7 +39,11 @@ A table can't put these on a book, so the mod does one of two things:
 
 Mending, Swift Sneak, Soul Speed, Frost Walker and Wind Burst never come from a table. Pick one (it turns orange) and the mod lists where to get it: librarians, trial chambers, chests, fishing and so on. **Start** puts the same list in chat, then rolls the other books you picked. Presets include these too.
 
-By default the best level a table can give, such as Efficiency IV, counts as max and is kept, so two can be combined in an anvil.
+By default the mod keeps books with an enchantment at its highest level, even ones you did not ask for. It keeps the second-highest level only when a table can't make the highest, such as Efficiency IV, because two of them combine into Efficiency V. Every other book it rolls goes to the grindstone. Books a stopped run could not grind are ground by the next one, until you restart the game.
+
+Before rolling, the mod checks your inventory. It skips wanted books you already carry, shown in green in the menu, and uses an Efficiency IV you already have as one half of Efficiency V. It does not look in chests. Turn off **Count books I have** to roll for another copy.
+
+Slots you lock with Inventory Profiles Next are respected: the mod takes no books or lapis from them.
 
 ## Settings
 
@@ -47,6 +51,6 @@ Open **Settings** in the mod's menu, or edit `config/autoenchanter.json`.
 
 ## Build
 
-`gradlew build` makes both jars. `gradlew runClientGameTest` plays through the mod in a real client of each version; `-Pshard=1` and `-Pshard=2` each run half of it.
+`gradlew build` makes both jars. `gradlew runClientGameTest` plays through the mod in a real client of each version; `-Pshard=1` and `-Pshard=2` each run half of it, `-Pshard=3` adds network delay and `-Pshard=4` blocks shift-clicks, as some inventory mods do.
 
 Shared code is in `src`. Only what differs between game versions is in `versions/<version>/src`.

@@ -99,14 +99,20 @@ final class EnchanterScreen extends Screen {
 	private Component oddsText;
 
 	private Component describeOdds(EnchantOdds.@Nullable Gear gear) {
-		if (gear == null && this.config.goals.equals(this.oddsKey)) {
-			return this.oddsText;
-		}
 		Map<String, Integer> rolled = new HashMap<>();
 		this.config.goals.forEach((id, level) -> {
 			EnchantOdds.Entry entry = this.odds.join().entry(id);
+			if (gear == null && entry != null && this.config.countOwnedBooks && OwnedBooks.has(this.minecraft.player.getInventory(), entry, level)) {
+				return;
+			}
 			rolled.put(id, entry != null && entry.fromTwoBooks(level) ? level - 1 : level);
 		});
+		if (rolled.isEmpty()) {
+			return Component.translatable("autoenchanter.stop.all_owned");
+		}
+		if (gear == null && rolled.equals(this.oddsKey)) {
+			return this.oddsText;
+		}
 		EnchantOdds.GoalOdds goals = gear != null ? gear.goals() : this.odds.join().forGoals(rolled);
 		EnchantOdds.Reroll reroll = !this.config.cheapRerolls ? EnchantOdds.Reroll.BEST
 			: gear != null ? EnchantOdds.Reroll.SPARE_BOOK : EnchantOdds.Reroll.CHEAP;
@@ -124,7 +130,7 @@ final class EnchanterScreen extends Screen {
 			return best.success() <= 0 ? Component.translatable("autoenchanter.menu.gear_never")
 				: Component.translatable("autoenchanter.menu.gear", Engine.gearIn(this.table.getMenu()).getHoverName(), percent);
 		}
-		this.oddsKey = Map.copyOf(this.config.goals);
+		this.oddsKey = Map.copyOf(rolled);
 		this.oddsText = best.success() <= 0 ? Component.translatable("autoenchanter.menu.elsewhere")
 			: Component.translatable("autoenchanter.menu.odds", percent, bestShelves);
 		return this.oddsText;

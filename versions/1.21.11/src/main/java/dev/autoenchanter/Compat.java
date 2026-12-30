@@ -23,6 +23,10 @@ final class Compat {
 		mc.gameMode.handleInventoryMouseClick(menu.containerId, slot, 0, ClickType.QUICK_MOVE, mc.player);
 	}
 
+	static void click(Minecraft mc, AbstractContainerMenu menu, int slot) {
+		mc.gameMode.handleInventoryMouseClick(menu.containerId, slot, 0, ClickType.PICKUP, mc.player);
+	}
+
 	static void swapWithHotbar(Minecraft mc, AbstractContainerMenu menu, int slot, int hotbarSlot) {
 		mc.gameMode.handleInventoryMouseClick(menu.containerId, slot, hotbarSlot, ClickType.SWAP, mc.player);
 	}

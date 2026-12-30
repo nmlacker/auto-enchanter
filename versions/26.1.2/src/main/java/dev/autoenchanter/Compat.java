@@ -23,6 +23,10 @@ final class Compat {
 		mc.gameMode.handleContainerInput(menu.containerId, slot, 0, ContainerInput.QUICK_MOVE, mc.player);
 	}
 
+	static void click(Minecraft mc, AbstractContainerMenu menu, int slot) {
+		mc.gameMode.handleContainerInput(menu.containerId, slot, 0, ContainerInput.PICKUP, mc.player);
+	}
+
 	static void swapWithHotbar(Minecraft mc, AbstractContainerMenu menu, int slot, int hotbarSlot) {
 		mc.gameMode.handleContainerInput(menu.containerId, slot, hotbarSlot, ContainerInput.SWAP, mc.player);
 	}

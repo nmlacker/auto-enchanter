@@ -4,6 +4,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import net.minecraft.ChatFormatting;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.FormattedCharSequence;
@@ -51,13 +53,21 @@ final class EnchantListWidget extends ScrollList<EnchantOdds.Entry> {
 		this.onChange.run();
 	}
 
+	/** Whether the player carries this wanted book already. */
+	private boolean isOwned(EnchantOdds.Entry entry) {
+		Integer level = this.levels.get(entry.id);
+		Minecraft mc = Minecraft.getInstance();
+		return !this.tableOnly && level != null && mc.player != null && Config.get().countOwnedBooks
+			&& OwnedBooks.has(mc.player.getInventory(), entry, level);
+	}
+
 	@Override
 	protected void drawRow(Font font, EnchantOdds.Entry entry, int left, int y, int right) {
 		Integer level = this.levels.get(entry.id);
 		Component levelText = level == null ? Component.literal("-") : Component.translatable("enchantment.level." + level);
 		int levelWidth = font.width(levelText);
 		boolean elsewhere = level != null && level > entry.bestTableLevel && !entry.fromTwoBooks(level);
-		int color = elsewhere ? 0xFFFF9E4A : level != null ? 0xFFFFE066 : 0xFFD0D0D0;
+		int color = this.isOwned(entry) ? 0xFF7FE07F : elsewhere ? 0xFFFF9E4A : level != null ? 0xFFFFE066 : 0xFFD0D0D0;
 		this.text(font, trim(font, entry.holder.value().description(), right - left - 4 - levelWidth), left, y + 2, color);
 		this.text(font, levelText.getVisualOrderText(), right - levelWidth, y + 2, color);
 	}
@@ -66,6 +76,9 @@ final class EnchantListWidget extends ScrollList<EnchantOdds.Entry> {
 	protected List<FormattedCharSequence> tooltipFor(Font font, EnchantOdds.Entry entry) {
 		int level = this.levels.getOrDefault(entry.id, this.topLevel(entry));
 		List<Component> text = new ArrayList<>();
+		if (this.isOwned(entry)) {
+			text.add(Component.translatable("autoenchanter.tooltip.owned").withStyle(ChatFormatting.GREEN));
+		}
 		if (level > entry.bestTableLevel) {
 			text.add(BookSources.title(entry, level));
 			text.addAll(BookSources.of(entry, level));

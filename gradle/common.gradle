@@ -13,11 +13,18 @@ fabricApi {
 	}
 }
 
-// -Pshard=1 or -Pshard=2 runs half of the in-game test.
+// -Pshard=1 and -Pshard=2 each run half of the in-game test, -Pshard=3 runs it with network delay,
+// -Pshard=4 with shift-clicks blocked. -PextraMods=<folder> loads other mods along with it.
 loom.runs.named('clientGameTest') {
 	vmArg "-Xmx1536m"
+	if (project.hasProperty('extraMods')) {
+		vmArg "-Dfabric.addMods=${extraMods}"
+	}
 	if (project.hasProperty('shard')) {
 		vmArg "-Dautoenchanter.shard=${shard}"
+		if (shard == '3') {
+			vmArg '-Dfabric.client.gametest.disableNetworkSynchronizer=true' // It would wait out the delay being tested.
+		}
 	}
 }
 

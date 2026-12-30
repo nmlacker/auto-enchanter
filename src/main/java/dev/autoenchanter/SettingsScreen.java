@@ -32,6 +32,7 @@ final class SettingsScreen extends Screen {
 		this.nextY = 24;
 		this.toggle("keep_max", this.config.keepMaxBooks, value -> this.config.keepMaxBooks = value);
 		this.toggle("best_table_level", this.config.bestTableLevelCountsAsMax, value -> this.config.bestTableLevelCountsAsMax = value);
+		this.toggle("count_owned", this.config.countOwnedBooks, value -> this.config.countOwnedBooks = value);
 		this.toggle("disenchant", this.config.autoDisenchant, value -> this.config.autoDisenchant = value);
 		this.toggle("cheap_rerolls", this.config.cheapRerolls, value -> this.config.cheapRerolls = value);
 		this.toggle("torches", this.config.useTorches, value -> this.config.useTorches = value);
@@ -59,7 +60,7 @@ final class SettingsScreen extends Screen {
 			.withTooltip(ignored -> Tooltip.create(Component.translatable(name + ".tooltip")))
 			.create(this.columnLeft(), this.nextY, this.columnWidth(), 20, Component.translatable(name), (ignored, on) -> setter.accept(on));
 		this.addRenderableWidget(button);
-		this.nextY += 22;
+		this.nextY += 21;
 	}
 
 	@Override

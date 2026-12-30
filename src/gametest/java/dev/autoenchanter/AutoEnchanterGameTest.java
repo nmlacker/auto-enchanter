@@ -36,6 +36,18 @@ public class AutoEnchanterGameTest implements FabricClientGameTest {
 
 			// -Pshard=1 or -Pshard=2 runs one half, so that two clients can share the work.
 			String shard = System.getProperty("autoenchanter.shard", "");
+			if (shard.equals("3")) {
+				this.worksWithDelay(context, world);
+				return;
+			}
+			if (shard.equals("4")) {
+				this.keepsOnlyMaxLevels(context);
+				this.ownedBooksCount(context, world);
+				this.leftoversAreGround(context, world);
+				this.grindstoneRecovers(context, world);
+				this.shiftClicksBlocked(context, world);
+				return;
+			}
 			if (!shard.equals("2")) {
 				this.oddsMatchVanilla(context, world);
 				this.gearOddsMatchVanilla(context, world);
@@ -468,6 +480,192 @@ public class AutoEnchanterGameTest implements FabricClientGameTest {
 		check(!messages.contains(" 0 books disenchanted"), "nothing was disenchanted");
 		check(this.count(context, "mending") == 1, "the player's own book was ground");
 		check(this.booksInGame(context) == 6, "books lost: " + this.booksInGame(context));
+	}
+
+	private void keepsOnlyMaxLevels(ClientGameTestContext context) {
+		context.runOnClient(mc -> {
+			Config.get().keepMaxBooks = true;
+			Config.get().alwaysKeep.clear();
+			EnchantOdds odds = EnchantOdds.forWorld(mc.level.registryAccess()).join();
+			Map<String, Integer> lowest = Map.of("protection", 4, "fortune", 3, "unbreaking", 3, "efficiency", 4, "sharpness", 4, "thorns", 2, "aqua_affinity", 1);
+			lowest.forEach((name, keepFrom) -> {
+				EnchantOdds.Entry entry = odds.entry("minecraft:" + name);
+				for (int level = 1; level <= entry.maxLevel; level++) {
+					check(Engine.INSTANCE.isWorthKeeping(odds, entry.holder, level) == level >= keepFrom, name + " " + level + " kept wrongly, or not at all");
+				}
+			});
+		});
+	}
+
+	private void ownedBooksCount(ClientGameTestContext context, TestSingleplayerContext world) {
+		// All there: nothing is rolled or used up, and no sources are listed.
+		this.prepare(context, world, Map.of("minecraft:protection", 3, "minecraft:mending", 1), 100, "book 5", "lapis_lazuli 9",
+			"enchanted_book[stored_enchantments={\"minecraft:protection\":4}]", "enchanted_book[stored_enchantments={\"minecraft:mending\":1}]");
+		this.openTable(context);
+		this.openMenu(context);
+		context.waitTicks(10);
+		context.takeScreenshot("owned");
+		context.clickScreenButton("gui.done");
+		context.waitForScreen(EnchantmentScreen.class);
+		this.pressStart(context);
+		this.waitUntilStopped(context, 200);
+		this.report(context, "all owned");
+		String messages = this.lastMessages(context);
+		check(messages.contains("You already have every book") && !messages.contains("Get it from"), "owned books not recognized: " + messages);
+		check(this.count(context, Items.LAPIS_LAZULI) == 9 && this.booksInGame(context) == 7, "something was used up");
+
+		// One is there, at too low a level to count for the other: only that other one is rolled.
+		this.prepare(context, world, Map.of("minecraft:mending", 1, "minecraft:fortune", 3), 100, "book 5", "lapis_lazuli 3",
+			"enchanted_book[stored_enchantments={\"minecraft:mending\":1}]", "enchanted_book[stored_enchantments={\"minecraft:fortune\":2}]");
+		this.openTable(context);
+		this.pressStart(context);
+		this.waitUntilStopped(context, 4000);
+		this.report(context, "one owned");
+		messages = this.lastMessages(context);
+		check(messages.contains("You already have: Mending.") && (messages.contains("Still missing: Fortune III") || messages.contains("Got it: Fortune III")), "wrong goals: " + messages);
+		check(this.booksInGame(context) == 7, "books lost");
+
+		// Both halves are there: they are combined without rolling. The book in between must not be used, it would lose Silk Touch.
+		run(world, "setblock -1 103 0 stone", "setblock -1 104 0 anvil");
+		this.prepare(context, world, Map.of("minecraft:efficiency", 5), 100, "book 5", "lapis_lazuli 9",
+			"enchanted_book[stored_enchantments={\"minecraft:efficiency\":4}]", "enchanted_book[stored_enchantments={\"minecraft:efficiency\":4,\"minecraft:silk_touch\":1}]",
+			"enchanted_book[stored_enchantments={\"minecraft:efficiency\":4,\"minecraft:unbreaking\":3}]");
+		this.openTable(context);
+		this.pressStart(context);
+		this.waitUntilStopped(context, 4000);
+		this.report(context, "both halves owned");
+		this.closeTable(context);
+		check(this.countLevel(context, "efficiency", 5) == 1 && this.countLevel(context, "unbreaking", 3) == 1 && this.count(context, "silk_touch") == 1
+			&& this.count(context, Items.LAPIS_LAZULI) == 9, "halves not combined: " + this.lastMessages(context));
+
+		// One half is there: only one more is rolled.
+		this.prepare(context, world, Map.of("minecraft:efficiency", 5), 300, "book 64", "lapis_lazuli 64", "lapis_lazuli 64", "lapis_lazuli 64",
+			"enchanted_book[stored_enchantments={\"minecraft:efficiency\":4}]");
+		this.openTable(context);
+		this.pressStart(context);
+		this.waitUntilStopped(context, 12000);
+		this.report(context, "one half owned");
+		this.closeTable(context);
+		messages = this.lastMessages(context);
+		check(this.countLevel(context, "efficiency", 5) == 1 && messages.contains(" 1 kept") || messages.contains("Aqua Affinity") || messages.contains("out of"), "half not used: " + messages);
+		run(world, "setblock -1 104 0 air", "setblock -1 103 0 air");
+	}
+
+	/** Misses of a run that ended early are ground by the next one. */
+	private void leftoversAreGround(ClientGameTestContext context, TestSingleplayerContext world) {
+		this.prepare(context, world, Map.of("minecraft:fortune", 3), 200, "book 12", "lapis_lazuli 12",
+			"enchanted_book[stored_enchantments={\"minecraft:sharpness\":1,\"minecraft:mending\":1}]");
+		context.runOnClient(mc -> Config.get().keepMaxBooks = false);
+		this.openTable(context);
+		this.pressStart(context);
+		context.waitFor(mc -> !Engine.INSTANCE.isRunning() || Engine.INSTANCE.rolled() >= 3, 4000);
+		this.closeTable(context);
+		int left = this.count(context, Items.ENCHANTED_BOOK) - 1;
+		this.openTable(context);
+		this.pressStart(context);
+		this.waitUntilStopped(context, 12000);
+		this.report(context, "after " + left + " leftovers");
+		context.runOnClient(mc -> Config.get().keepMaxBooks = true);
+		String messages = this.lastMessages(context);
+		this.closeTable(context);
+		check(left > 0 || messages.contains("Done"), "nothing was left over");
+		check(messages.contains("Done") || this.count(context, Items.ENCHANTED_BOOK) == 1, "misses left: " + this.count(context, Items.ENCHANTED_BOOK));
+		check(this.count(context, "mending") == 1, "the player's own book was ground");
+	}
+
+	/** A second book in the grindstone used to block it for good. */
+	private void grindstoneRecovers(ClientGameTestContext context, TestSingleplayerContext world) {
+		this.prepare(context, world, Map.of("minecraft:fortune", 3), 200, "book 4", "lapis_lazuli 9",
+			"enchanted_book[stored_enchantments={\"minecraft:sharpness\":1,\"minecraft:mending\":1}]");
+		this.openTable(context);
+		this.pressStart(context);
+		context.waitFor(mc -> !Engine.INSTANCE.isRunning() || mc.screen instanceof net.minecraft.client.gui.screens.inventory.GrindstoneScreen, 4000);
+		boolean jammed = world.getServer().computeOnServer(server -> {
+			var player = server.getPlayerList().getPlayers().getFirst();
+			var inventory = player.getInventory();
+			for (int slot = 0; slot < 36; slot++) {
+				if (player.containerMenu instanceof net.minecraft.world.inventory.GrindstoneMenu menu && inventory.getItem(slot).is(Items.ENCHANTED_BOOK)
+					&& EnchantmentHelper.getEnchantmentsForCrafting(inventory.getItem(slot)).keySet().stream().anyMatch(e -> e.is(net.minecraft.world.item.enchantment.Enchantments.MENDING))) {
+					menu.getSlot(1).set(inventory.removeItemNoUpdate(slot));
+					return true;
+				}
+			}
+			return false;
+		});
+		this.waitUntilStopped(context, 6000);
+		this.report(context, "jammed grindstone (" + jammed + ")");
+		String messages = this.lastMessages(context);
+		check(jammed || messages.contains("Done"), "the grindstone was not jammed");
+		check(messages.contains("out of lapis") || messages.contains("Done"), "did not recover: " + messages);
+		check(this.count(context, "mending") == 1, "the player's own book was ground");
+		check(this.booksInGame(context) == 5, "books lost: " + this.booksInGame(context));
+	}
+
+	/** Uses the real Inventory Profiles Next when it is loaded with -PextraMods. */
+	private void shiftClicksBlocked(ClientGameTestContext context, TestSingleplayerContext world) {
+		boolean real = net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("inventoryprofilesnext");
+		this.prepare(context, world, Map.of("minecraft:fortune", 3), 200, "cobblestone 5", "book 6", "lapis_lazuli 9", "lapis_lazuli[custom_name=\"Blue\"] 5",
+			"enchanted_book[stored_enchantments={\"minecraft:sharpness\":1,\"minecraft:mending\":1}]");
+		this.openTable(context);
+		if (real) {
+			context.runOnClient(mc -> {
+				try {
+					Class<?> type = Class.forName("org.anti_ad.mc.ipnext.event.LockSlotsHandler");
+					Object handler = type.getField("INSTANCE").get(null);
+					@SuppressWarnings("unchecked")
+					Set<Integer> locked = (Set<Integer>) type.getMethod("getLockedInvSlotsStoredValue").invoke(handler);
+					locked.add(0);
+					check(LockedSlots.contains(0) && !LockedSlots.contains(1), "locked slots not recognized");
+					// What clicking the locked cobblestone does.
+					type.getMethod("setLastMouseClickSlot", net.minecraft.world.inventory.Slot.class).invoke(handler, mc.player.containerMenu.getSlot(29));
+				} catch (ReflectiveOperationException e) {
+					throw new AssertionError(e);
+				}
+			});
+		} else {
+			System.setProperty("autoenchanter.blockShiftClicks", "true");
+		}
+		context.runOnClient(mc -> {
+			var menu = mc.player.containerMenu;
+			Compat.shiftClick(mc, menu, 30);
+			check(!menu.getSlot(0).hasItem(), "shift-clicks are not blocked");
+		});
+		this.pressStart(context);
+		this.waitUntilStopped(context, 12000);
+		System.clearProperty("autoenchanter.blockShiftClicks");
+		this.report(context, "shift-clicks blocked by " + (real ? "Inventory Profiles Next" : "test"));
+		String messages = this.lastMessages(context);
+		int lapis = this.count(context, Items.LAPIS_LAZULI);
+		check(messages.contains("Done") || messages.contains("out of lapis") && lapis == 0, lapis + " lapis left: " + messages);
+		check(this.count(context, "mending") == 1, "the player's own book was ground");
+		check(this.booksInGame(context) == 7, "books lost: " + this.booksInGame(context));
+	}
+
+	/** The server's corrections arrive late and briefly show an old state: nothing may get stuck, lost or ground by mistake. */
+	private void worksWithDelay(ClientGameTestContext context, TestSingleplayerContext world) {
+		for (int delay : new int[]{3, 6, 12}) {
+			context.runOnClient(mc -> Lag.set(mc, 0));
+			context.waitTicks(20);
+			this.prepare(context, world, Map.of("minecraft:fortune", 3), 200, "book 6", "lapis_lazuli 9", "lapis_lazuli[custom_name=\"Blue\"] 9",
+				"enchanted_book[stored_enchantments={\"minecraft:sharpness\":1,\"minecraft:mending\":1}]");
+			context.runOnClient(mc -> Lag.set(mc, delay));
+			context.waitTicks(30);
+			this.openTable(context);
+			context.waitTicks(2 * delay);
+			this.pressStart(context);
+			this.waitUntilStopped(context, 12000);
+			context.waitTicks(3 * delay);
+			this.report(context, "delay of " + delay + " ticks");
+			String messages = this.lastMessages(context);
+			boolean grindstoneOpen = context.computeOnClient(mc -> mc.screen instanceof net.minecraft.client.gui.screens.inventory.GrindstoneScreen);
+			int lapis = this.count(context, Items.LAPIS_LAZULI);
+			this.closeTable(context);
+			context.waitTicks(3 * delay);
+			check(!grindstoneOpen, "left at the grindstone");
+			check(messages.contains("Done") || messages.contains("out of lapis") && lapis == 0, lapis + " lapis left: " + messages);
+			check(this.count(context, "mending") == 1, "the player's own book was ground");
+			check(this.booksInGame(context) == 7, "books lost: " + this.booksInGame(context));
+		}
 	}
 
 	private void stopsSafely(ClientGameTestContext context, TestSingleplayerContext world) {
