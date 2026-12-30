@@ -1,0 +1,17 @@
+{
+	"schemaVersion": 1,
+	"id": "autoenchanter",
+	"version": "${version}",
+	"name": "Auto Enchanter",
+	"description": "Rolls books at an enchanting table until you get the ones you asked for, blocking bookshelves with torches and recycling misses in a grindstone.",
+	"environment": "client",
+	"entrypoints": {
+		"client": ["dev.autoenchanter.AutoEnchanterClient"]
+	},
+	"depends": {
+		"fabricloader": ">=${loader}",
+		"minecraft": "~${minecraft}",
+		"java": ">=${java}",
+		"fabric-api": "*"
+	}
+}

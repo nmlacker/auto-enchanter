@@ -1,0 +1,47 @@
+// Shared by every version: the code lives in /src, and only what differs between game versions in versions/<version>/src.
+base {
+	archivesName = "auto-enchanter-mc${minecraft_version}"
+}
+
+fabricApi {
+	configureTests {
+		createSourceSet = true
+		modId = "autoenchanter-test"
+		enableGameTests = false
+		enableClientGameTests = true
+		eula = true
+	}
+}
+
+sourceSets {
+	main {
+		java.srcDir rootProject.file('src/main/java')
+		resources.srcDir rootProject.file('src/main/resources')
+	}
+	gametest {
+		java.srcDir rootProject.file('src/gametest/java')
+		resources.srcDir rootProject.file('src/gametest/resources')
+	}
+}
+
+dependencies {
+	minecraft "com.mojang:minecraft:${minecraft_version}"
+}
+
+processResources {
+	def values = [version: project.version, minecraft: minecraft_version, java: java_version, loader: loader_version]
+	inputs.properties(values)
+	filesMatching("fabric.mod.json") {
+		expand(values)
+	}
+}
+
+tasks.withType(JavaCompile).configureEach {
+	options.release = java_version as int
+}
+
+java {
+	withSourcesJar()
+	sourceCompatibility = java_version
+	targetCompatibility = java_version
+}
