@@ -4,12 +4,12 @@ A client-side Fabric mod for Minecraft 26.1.2 and 1.21.11. It rolls books at an 
 
 ## Install
 
-Needs [Fabric Loader](https://fabricmc.net/use/) 0.20.1 or newer. Put the jar for your game version and the matching [Fabric API](https://modrinth.com/mod/fabric-api) in your `mods` folder.
+Needs [Fabric Loader](https://fabricmc.net/use/) 0.20.1 or newer. Download the jar for your game version from the [latest release](https://github.com/nmlacker/auto-enchanter/releases/latest) and put it and the matching [Fabric API](https://modrinth.com/mod/fabric-api) in your `mods` folder.
 
-| Minecraft | Java | Jar |
+| Minecraft | Java | File |
 | --- | --- | --- |
-| 26.1.2 | 25 | `versions/26.1.2/build/libs/auto-enchanter-mc26.1.2-1.3.0.jar` |
-| 1.21.11 | 21 | `versions/1.21.11/build/libs/auto-enchanter-mc1.21.11-1.3.0.jar` |
+| 26.1.2 | 25 | `auto-enchanter-mc26.1.2-<version>.jar` |
+| 1.21.11 | 21 | `auto-enchanter-mc1.21.11-<version>.jar` |
 
 Servers do not need the mod, but many forbid automation, so check the rules first.
 
@@ -51,6 +51,6 @@ Open **Settings** in the mod's menu, or edit `config/autoenchanter.json`.
 
 ## Build
 
-`gradlew build` makes both jars. `gradlew runClientGameTest` plays through the mod in a real client of each version; `-Pshard=1` and `-Pshard=2` each run half of it, `-Pshard=3` adds network delay and `-Pshard=4` blocks shift-clicks, as some inventory mods do.
+`gradlew build` makes both jars, in `versions/<minecraft version>/build/libs`. `gradlew runClientGameTest` plays through the mod in a real client of each version; `-Pshard=1` and `-Pshard=2` each run half of it, `-Pshard=3` adds network delay and `-Pshard=4` blocks shift-clicks, as some inventory mods do.
 
 Shared code is in `src`. Only what differs between game versions is in `versions/<version>/src`.
